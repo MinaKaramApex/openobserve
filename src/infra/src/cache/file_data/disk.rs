@@ -372,9 +372,10 @@ impl FileData {
             let cfg = get_config();
             // scaled so one full-cache write cannot flush a whole result/aggregation bucket
             let scale_factor = max(1, cfg.disk_cache.max_size / max(1, self.max_size));
-            let need_release_size = min(
+            let need_release_size = need_release_size(
                 self.max_size,
-                max(cfg.disk_cache.release_size / scale_factor, data_size * 100),
+                cfg.disk_cache.release_size / scale_factor,
+                data_size,
             );
             self.gc(need_release_size).await;
         }
@@ -1750,9 +1751,38 @@ async fn write_tmp_file(file: &str, data: Bytes) -> Result<(String, String), any
     Ok((file.to_string(), tmp_file.to_string()))
 }
 
+/// Bytes to free when a new file of `data_size` does not fit in a full bucket: the configured
+/// release size, or the new file's size when that is larger, never more than the bucket.
+/// (It was `data_size * 100`, which empties a whole bucket for any file over 1% of it, as
+/// parquet files of 10 MB and more are with the default bucket sizes.)
+fn need_release_size(bucket_size: usize, release_size: usize, data_size: usize) -> usize {
+    min(bucket_size, max(release_size, data_size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn need_release_size_cases() {
+        const MB: usize = 1024 * 1024;
+        // (bucket, release, file, expected)
+        let cases = [
+            // a file smaller than the release size frees the release size, not the bucket
+            (1024 * MB, 102 * MB, 20 * MB, 102 * MB),
+            // a file larger than the release size frees its own size
+            (1024 * MB, 102 * MB, 300 * MB, 300 * MB),
+            // never more than the bucket
+            (1024 * MB, 102 * MB, 2048 * MB, 1024 * MB),
+        ];
+        for (bucket, release, file, expected) in cases {
+            assert_eq!(
+                need_release_size(bucket, release, file),
+                expected,
+                "bucket {bucket} release {release} file {file}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
